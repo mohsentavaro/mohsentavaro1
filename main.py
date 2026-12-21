@@ -69,7 +69,7 @@ GEMINI_MODELS = [
 
 # ساعت کاری تهران: ۰۹:۰۰ تا ۲۳:۴۵
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
-ACTIVE_START_HOUR = 9
+ACTIVE_START_HOUR = 19
 ACTIVE_END_HOUR = 23
 ACTIVE_END_MINUTE = 45
 MAX_RUN_SECONDS = 5 * 3600
