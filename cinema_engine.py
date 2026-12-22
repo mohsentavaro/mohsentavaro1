@@ -141,35 +141,50 @@ def generate_sfx_tick_bed(out_wav: str, total_dur: float):
     _write_stereo_wav(out_wav, sig, sr)
 
 
-# ==================== ۲. جداسازی سوژه برای افکت 2.5D Parallax (متن پشت سوژه) ====================
-def extract_subject_cutout_sync(photo_path: str, work_dir: str, idx: int) -> dict:
-    if not photo_path or not os.path.exists(photo_path):
-        return {"bg_path": "", "fg_path": "", "has_depth": False}
+# ==================== ۲. کادربندی هوشمند عکس (بدون زوم اضافی) + جداسازی سوژه 2.5D ====================
+def _fit_cover_pil(im: Image.Image, tw: int, th: int, y_bias: float = 0.28) -> Image.Image:
+    iw, ih = im.size
+    scale = max(tw / max(1, iw), th / max(1, ih))
+    nw, nh = max(tw, int(round(iw * scale))), max(th, int(round(ih * scale)))
+    resized = im.resize((nw, nh), Image.Resampling.LANCZOS)
+    x0 = max(0, (nw - tw) // 2)
+    y0 = max(0, min(nh - th, int((nh - th) * y_bias)))
+    return resized.crop((x0, y0, x0 + tw, y0 + th))
 
-    bg_path = os.path.join(work_dir, f"bg_{idx:02d}.jpg")
+
+def extract_subject_cutout_sync(photo_path: str, work_dir: str, idx: int) -> dict:
+    """
+    کادربندی استاندارد بدون زوم و برش دوگانه:
+    - orig_path: عکس کامل با نسبت اصلی (برای کارت ۳ بعدی، مونتاژ و پس‌زمینه تار)
+    - hero_path: کادر متناسب ۱۰۸۰×۸۲۰ (نسبت ۴:۳ دقیقاً هم‌اندازه پنجره دید)
+    - fg_path: سوژه جداشده از همان ۱۰۸۰×۸۲۰ برای افکت دقیق «متن پشت سوژه (2.5D)»
+    """
+    if not photo_path or not os.path.exists(photo_path):
+        return {"orig_path": "", "hero_path": "", "fg_path": "", "has_depth": False}
+
+    orig_path = os.path.join(work_dir, f"orig_{idx:02d}.jpg")
+    hero_path = os.path.join(work_dir, f"hero_{idx:02d}.jpg")
     fg_path = os.path.join(work_dir, f"fg_{idx:02d}.png")
 
     try:
         im = Image.open(photo_path).convert("RGB")
-        tw, th = 1080, 1920
-        iw, ih = im.size
-        scale = max(tw / max(1, iw), th / max(1, ih))
-        nw, nh = max(tw, int(iw * scale)), max(th, int(ih * scale))
-        resized = im.resize((nw, nh), Image.Resampling.LANCZOS)
-        x0 = (nw - tw) // 2
-        y0 = max(0, min(nh - th, int((nh - th) * 0.35)))
-        cropped = resized.crop((x0, y0, x0 + tw, y0 + th))
-        cropped.save(bg_path, "JPEG", quality=92)
+        orig_copy = im.copy()
+        orig_copy.thumbnail((1400, 1400), Image.Resampling.LANCZOS)
+        orig_copy.save(orig_path, "JPEG", quality=92)
+
+        hw, hh = 1080, 820
+        hero_im = _fit_cover_pil(im, hw, hh, y_bias=0.28)
+        hero_im.save(hero_path, "JPEG", quality=92)
     except Exception:
-        return {"bg_path": "", "fg_path": "", "has_depth": False}
+        return {"orig_path": "", "hero_path": "", "fg_path": "", "has_depth": False}
 
     sess = _get_rembg_session()
     if sess is None:
-        return {"bg_path": bg_path, "fg_path": "", "has_depth": False}
+        return {"orig_path": orig_path, "hero_path": hero_path, "fg_path": "", "has_depth": False}
 
     try:
         import rembg
-        small_in = cropped.resize((540, 960), Image.Resampling.LANCZOS)
+        small_in = hero_im.resize((540, 410), Image.Resampling.LANCZOS)
         cut_small = rembg.remove(small_in, session=sess)
         alpha_s = cut_small.split()[-1]
         alpha_arr = np.array(alpha_s, dtype=np.uint8)
@@ -177,20 +192,18 @@ def extract_subject_cutout_sync(photo_path: str, work_dir: str, idx: int) -> dic
         fg_ratio = float(np.mean(fg_mask))
         mean_fg_alpha = float(np.mean(alpha_arr[fg_mask])) if np.any(fg_mask) else 0.0
 
-        # فیلتر کیفیت: فقط وقتی سوژه واقعی (چهره/بنا/خودرو) تمیز و در ناحیه متن جدا شده باشد
-        if 0.08 <= fg_ratio <= 0.76 and mean_fg_alpha >= 190.0:
-            top_mid_ratio = float(np.mean(fg_mask[180:620, 70:470]))
-            if top_mid_ratio >= 0.09:
-                alpha_full = alpha_s.resize((tw, th), Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(1.4))
-                fg_rgba = cropped.convert("RGBA")
+        if 0.10 <= fg_ratio <= 0.72 and mean_fg_alpha >= 195.0:
+            mid_zone_ratio = float(np.mean(fg_mask[45:290, 90:450]))
+            if mid_zone_ratio >= 0.12:
+                alpha_full = alpha_s.resize((hw, hh), Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(1.2))
+                fg_rgba = hero_im.convert("RGBA")
                 fg_rgba.putalpha(alpha_full)
                 fg_rgba.save(fg_path, "PNG")
-                return {"bg_path": bg_path, "fg_path": fg_path, "has_depth": True}
+                return {"orig_path": orig_path, "hero_path": hero_path, "fg_path": fg_path, "has_depth": True}
     except Exception as e:
         print(f"[cinema_engine] cutout skipped for slide {idx}: {e}")
 
-    return {"bg_path": bg_path, "fg_path": "", "has_depth": False}
-
+    return {"orig_path": orig_path, "hero_path": hero_path, "fg_path": "", "has_depth": False}
 
 # ==================== ۳. سناریوی محاوره‌ای + تله کنجکاوی Cold Open ====================
 def _default_smart_tag(text: str, existing: str = "") -> str:
@@ -344,7 +357,7 @@ async def prepare_cinema_editorial(session, items: list, helpers: dict) -> dict:
     }
 
 
-# ==================== ۴. میکس صدای چندلایه استودیویی ====================
+# ==================== ۴. میکس صدای چندلایه استودیویی (بدون خوردگی اول و آخر کلام) ====================
 async def prepare_cinema_audio(session, editorial: dict, work_dir: str, helpers: dict) -> dict:
     synth_tts = helpers["synth_tts"]
     run_ffmpeg = helpers["run_ffmpeg"]
@@ -370,13 +383,13 @@ async def prepare_cinema_audio(session, editorial: dict, work_dir: str, helpers:
         ord_p = ordinals[idx] if idx < len(ordinals) else f"خَبَرِ {idx + 1}؛"
         sp = apply_pron(ed.get("spoken_text") or ed.get("display_headline") or "")
         segments.append((f"خبر {to_fa(str(idx + 1))}", f"{ord_p} {sp}.", False, bool(ed.get("has_number"))))
-    segments.append(("پایان", "بَرایِ خَبَرهایِ فُوریِ بَعدی فالو کُن و نَظَرِتو کامِنت بِذار.", True, False))
+    segments.append(("پایان", "بَرایِ خَبَرهایِ بَعدی فالو کُن و نَظَرِتو کامِنت بِذار.", True, False))
 
     sfx_boom = os.path.join(work_dir, "sfx_boom.wav")
     sfx_whoosh = os.path.join(work_dir, "sfx_whoosh.wav")
     sfx_ping = os.path.join(work_dir, "sfx_ping.wav")
     sfx_click = os.path.join(work_dir, "sfx_click.wav")
-    generate_sfx_boom_riser(sfx_boom, dur=0.65)
+    generate_sfx_boom_riser(sfx_boom, dur=0.55)
     generate_sfx_whoosh(sfx_whoosh, dur=0.34)
     generate_sfx_number_ping(sfx_ping, dur=0.32)
     generate_sfx_ui_click(sfx_click, dur=0.14)
@@ -392,7 +405,7 @@ async def prepare_cinema_audio(session, editorial: dict, work_dir: str, helpers:
 
         if cacheable:
             eng_hint = locked_engine or ("ElevenLabs" if el_key else ("Gemini TTS" if gem_keys else "Edge TTS"))
-            ck = hashlib.md5(f"cin3|{eng_hint}|{voice_prof}|{el_voice}|{sc_txt}".encode("utf-8")).hexdigest()
+            ck = hashlib.md5(f"cin4|{eng_hint}|{voice_prof}|{el_voice}|{sc_txt}".encode("utf-8")).hexdigest()
             cached_p = tts_cache.get(ck)
             if cached_p and os.path.exists(cached_p) and os.path.getsize(cached_p) > 2000:
                 shutil.copy(cached_p, w_p)
@@ -423,7 +436,7 @@ async def prepare_cinema_audio(session, editorial: dict, work_dir: str, helpers:
                     "💡 کلیدهای رایگان بیشتر (از پروژه‌های جداگانه) را با کاما داخل GEMINI_API_KEY_2 اضافه کنید."
                 )
             sil = os.path.join(work_dir, f"cin_sil_{k:02d}.wav")
-            def_d = 2.2 if k == 0 else (2.3 if k == len(segments) - 1 else 3.4)
+            def_d = 2.4 if k == 0 else (2.6 if k == len(segments) - 1 else 3.4)
             run_ffmpeg(["ffmpeg", "-y", "-f", "lavfi", "-t", f"{def_d:.2f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100", sil])
             seg_wavs.append(sil)
             seg_durs.append(def_d)
@@ -433,64 +446,66 @@ async def prepare_cinema_audio(session, editorial: dict, work_dir: str, helpers:
         if not locked_engine and eng:
             locked_engine = eng
 
-        # ریتم تند و پرانرژی (+6% سرعت طبیعی بدون تغییر زیر و بمی صدا)
         brisk_p = os.path.join(work_dir, f"cin_brisk_{k:02d}.wav")
-        run_ffmpeg(["ffmpeg", "-y", "-i", w_p, "-af", "atempo=1.06", "-ar", "44100", "-ac", "2", brisk_p])
+        run_ffmpeg(["ffmpeg", "-y", "-i", w_p, "-af", "atempo=1.05", "-ar", "44100", "-ac", "2", brisk_p])
         brisk_dur = probe_dur(brisk_p) or dur
 
         padded = os.path.join(work_dir, f"cin_pad_{k:02d}.wav")
         if k == 0:
-            delay_ms = 80
-            target_d = max(2.1, min(3.4, brisk_dur + 0.30))
+            # حذف کامل سقف برش + ۱۸۰ms فاصله از ضربه اول تا کلمه ابتدایی و انتهایی کامل شنیده شوند
+            delay_ms = 180
+            target_d = max(2.4, brisk_dur + (delay_ms / 1000.0) + 0.40)
             run_ffmpeg([
                 "ffmpeg", "-y", "-i", brisk_p, "-i", sfx_boom,
                 "-filter_complex",
-                f"[0:a]adelay={delay_ms}|{delay_ms},volume=2.0,apad=whole_dur={target_d:.2f}[v];"
-                f"[1:a]volume=1.35,apad=whole_dur={target_d:.2f}[s1];"
-                f"[v][s1]amix=inputs=2:duration=first:dropout_transition=0[out]",
-                "-map", "[out]", "-ar", "44100", "-ac", "2", padded,
+                f"[0:a]adelay={delay_ms}|{delay_ms},volume=2.1,apad=whole_dur={target_d:.2f}[v];"
+                f"[1:a]volume=0.85,apad=whole_dur={target_d:.2f}[s1];"
+                f"[v][s1]amix=inputs=2:duration=longest:dropout_transition=0[out]",
+                "-map", "[out]", "-ar", "44100", "-ac", "2", "-t", f"{target_d:.2f}", padded,
             ])
-            seg_speech_spans.append((0.08, brisk_dur))
+            seg_speech_spans.append((delay_ms / 1000.0, brisk_dur))
         elif k == len(segments) - 1:
-            delay_ms = 120
-            target_d = max(2.3, min(3.2, brisk_dur + 0.36))
-            click_ms = int(target_d * 0.45 * 1000)
+            # حذف کامل سقف برش + ۰.۶۵s تنفس انتهایی تا پایان کلام هرگز قطع نشود
+            delay_ms = 160
+            target_d = max(2.8, brisk_dur + (delay_ms / 1000.0) + 0.65)
+            click_ms = int(target_d * 0.48 * 1000)
             run_ffmpeg([
                 "ffmpeg", "-y", "-i", brisk_p, "-i", sfx_whoosh, "-i", sfx_click,
                 "-filter_complex",
                 f"[0:a]adelay={delay_ms}|{delay_ms},volume=3.0,apad=whole_dur={target_d:.2f}[v];"
-                f"[1:a]volume=1.65,apad=whole_dur={target_d:.2f}[s1];"
-                f"[2:a]adelay={click_ms}|{click_ms},volume=2.1,apad=whole_dur={target_d:.2f}[s2];"
-                f"[v][s1][s2]amix=inputs=3:duration=first:dropout_transition=0[out]",
-                "-map", "[out]", "-ar", "44100", "-ac", "2", padded,
+                f"[1:a]volume=1.55,apad=whole_dur={target_d:.2f}[s1];"
+                f"[2:a]adelay={click_ms}|{click_ms},volume=2.0,apad=whole_dur={target_d:.2f}[s2];"
+                f"[v][s1][s2]amix=inputs=3:duration=longest:dropout_transition=0[out]",
+                "-map", "[out]", "-ar", "44100", "-ac", "2", "-t", f"{target_d:.2f}", padded,
             ])
-            seg_speech_spans.append((0.12, brisk_dur))
+            seg_speech_spans.append((delay_ms / 1000.0, brisk_dur))
         else:
-            delay_ms = 140
-            target_d = max(3.0, brisk_dur + 0.30)
+            delay_ms = 150
+            target_d = max(3.0, brisk_dur + (delay_ms / 1000.0) + 0.35)
             if has_num:
                 run_ffmpeg([
                     "ffmpeg", "-y", "-i", brisk_p, "-i", sfx_whoosh, "-i", sfx_ping,
                     "-filter_complex",
                     f"[0:a]adelay={delay_ms}|{delay_ms},volume=3.0,apad=whole_dur={target_d:.2f}[v];"
-                    f"[1:a]volume=1.65,apad=whole_dur={target_d:.2f}[s1];"
-                    f"[2:a]adelay=420|420,volume=1.35,apad=whole_dur={target_d:.2f}[s2];"
-                    f"[v][s1][s2]amix=inputs=3:duration=first:dropout_transition=0[out]",
-                    "-map", "[out]", "-ar", "44100", "-ac", "2", padded,
+                    f"[1:a]volume=1.55,apad=whole_dur={target_d:.2f}[s1];"
+                    f"[2:a]adelay=420|420,volume=1.30,apad=whole_dur={target_d:.2f}[s2];"
+                    f"[v][s1][s2]amix=inputs=3:duration=longest:dropout_transition=0[out]",
+                    "-map", "[out]", "-ar", "44100", "-ac", "2", "-t", f"{target_d:.2f}", padded,
                 ])
             else:
                 run_ffmpeg([
                     "ffmpeg", "-y", "-i", brisk_p, "-i", sfx_whoosh,
                     "-filter_complex",
                     f"[0:a]adelay={delay_ms}|{delay_ms},volume=2.0,apad=whole_dur={target_d:.2f}[v];"
-                    f"[1:a]volume=1.25,apad=whole_dur={target_d:.2f}[s1];"
-                    f"[v][s1]amix=inputs=2:duration=first:dropout_transition=0[out]",
-                    "-map", "[out]", "-ar", "44100", "-ac", "2", padded,
+                    f"[1:a]volume=1.20,apad=whole_dur={target_d:.2f}[s1];"
+                    f"[v][s1]amix=inputs=2:duration=longest:dropout_transition=0[out]",
+                    "-map", "[out]", "-ar", "44100", "-ac", "2", "-t", f"{target_d:.2f}", padded,
                 ])
-            seg_speech_spans.append((0.14, brisk_dur))
+            seg_speech_spans.append((delay_ms / 1000.0, brisk_dur))
 
+        actual_d = probe_dur(padded) or target_d
         seg_wavs.append(padded)
-        seg_durs.append(target_d)
+        seg_durs.append(actual_d)
 
     total_sec = sum(seg_durs)
     list_f = os.path.join(work_dir, "cin_nar_list.txt")
@@ -499,6 +514,10 @@ async def prepare_cinema_audio(session, editorial: dict, work_dir: str, helpers:
             f.write(f"file '{sw}'\n")
     voice_sfx_full = os.path.join(work_dir, "cin_voice_sfx.wav")
     run_ffmpeg(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_f, "-c", "copy", voice_sfx_full])
+    full_voice_dur = probe_dur(voice_sfx_full) or total_sec
+    if full_voice_dur > total_sec:
+        seg_durs[-1] += (full_voice_dur - total_sec)
+        total_sec = full_voice_dur
 
     pulses = []
     try:
@@ -524,9 +543,9 @@ async def prepare_cinema_audio(session, editorial: dict, work_dir: str, helpers:
         "-stream_loop", "-1", "-i", bg_music,
         "-i", tick_bed,
         "-filter_complex",
-        "[0:a]volume=2.75[v];[1:a]volume=0.45[m];[2:a]volume=0.34[tk];"
+        "[0:a]volume=2.75[v];[1:a]volume=0.45[m];[2:a]volume=0.32[tk];"
         "[v][m][tk]amix=inputs=3:duration=first:dropout_transition=1,alimiter=limit=0.95[out]",
-        "-map", "[out]", "-ar", "44100", "-ac", "2", "-t", f"{total_sec:.2f}", mixed_wav,
+        "-map", "[out]", "-ar", "44100", "-ac", "2", "-t", f"{total_sec + 0.12:.2f}", mixed_wav,
     ])
     return {
         "audio_path": mixed_wav,
@@ -537,8 +556,7 @@ async def prepare_cinema_audio(session, editorial: dict, work_dir: str, helpers:
         "engine": f"{locked_engine or 'Gemini TTS'} - {voice_title_fa} (سینمایی 3D)",
     }
 
-
-# ==================== ۵. موتور انیمیشن سینمایی تحت وب (HTML5 + CSS 3D + 2.5D Parallax + Light Sweep + Film Grain) ====================
+# ==================== ۵. موتور انیمیشن سینمایی تحت وب (کادر کامل بدون زوم + 2.5D + Light Sweep) ====================
 def _font_uri(candidates: list) -> str:
     for p in candidates:
         if os.path.exists(p):
@@ -590,68 +608,79 @@ html, body {{
   will-change: transform, filter;
 }}
 .bg-photo {{
-  position: absolute; inset: -60px;
-  background-size: cover; background-position: center 30%;
+  position: absolute; inset: -30px;
+  background-size: cover; background-position: center;
   will-change: transform, filter;
 }}
 .bg-vignette {{
   position: absolute; inset: 0;
   background:
-    linear-gradient(180deg, rgba(6,10,18,0.82) 0%, rgba(6,10,18,0.16) 26%, rgba(6,10,18,0.22) 58%, rgba(6,10,18,0.92) 86%, rgba(6,10,18,0.98) 100%);
+    linear-gradient(180deg, rgba(6,10,18,0.82) 0%, rgba(6,10,18,0.28) 25%, rgba(6,10,18,0.32) 60%, rgba(6,10,18,0.92) 86%, rgba(6,10,18,0.98) 100%);
   pointer-events: none;
 }}
 .orb {{
-  position: absolute; border-radius: 50%; filter: blur(95px); opacity: 0.40;
+  position: absolute; border-radius: 50%; filter: blur(95px); opacity: 0.36;
   pointer-events: none; will-change: transform;
 }}
+/* استیج 2.5D Parallax در قاب دقیق ۱۰۸۰×۸۲۰ (بدون زوم اضافی روی عکس‌های افقی و عمودی) */
+#depth-stage {{
+  position: absolute; left: 0; top: 270px; width: 1080px; height: 820px;
+  overflow: hidden; z-index: 5; display: none;
+  -webkit-mask-image: linear-gradient(180deg, transparent 0%, #000 10%, #000 84%, transparent 100%);
+  mask-image: linear-gradient(180deg, transparent 0%, #000 10%, #000 84%, transparent 100%);
+}}
+#depth-bg-sharp {{
+  position: absolute; inset: 0;
+  background-size: 100% 100%; background-position: center; background-repeat: no-repeat;
+  will-change: transform;
+}}
 #depth-backdrop-text {{
-  position: absolute; left: 40px; right: 40px; top: 310px;
+  position: absolute; left: 30px; right: 30px; top: 46px;
   text-align: center; font-family: 'Lalezar', 'VazirBold', sans-serif;
-  font-size: 168px; line-height: 0.98; letter-spacing: -1px;
-  background: linear-gradient(180deg, #ffffff 0%, var(--accent, #38dafa) 85%);
+  font-size: 158px; line-height: 0.98; letter-spacing: -1px;
+  background: linear-gradient(180deg, #ffffff 0%, var(--accent, #38dafa) 88%);
   -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-  filter: drop-shadow(0 12px 35px var(--accent-glow, rgba(56,218,250,0.55)));
-  z-index: 4; display: none;
+  filter: drop-shadow(0 10px 30px var(--accent-glow, rgba(56,218,250,0.65)));
+  z-index: 6;
 }}
 #depth-subject {{
-  position: absolute; inset: -60px;
-  background-size: cover; background-position: center 30%;
-  z-index: 6; display: none; pointer-events: none;
+  position: absolute; inset: 0;
+  background-size: 100% 100%; background-position: center; background-repeat: no-repeat;
+  z-index: 8; pointer-events: none; will-change: transform;
 }}
+/* کارت سه‌بعدی شیشه‌ای با نمایش کامل تصویر اصلی (بدون برش دوگانه) */
 #card3d-wrap {{
-  position: absolute; left: 86px; right: 86px; top: 325px; height: 730px;
+  position: absolute; left: 66px; right: 66px; top: 325px; height: 690px;
   transform-style: preserve-3d; z-index: 7; display: none;
 }}
 #card3d-inner {{
   position: relative; width: 100%; height: 100%;
   border-radius: 34px; overflow: hidden;
-  background: rgba(12, 18, 30, 0.72);
+  background: rgba(12, 18, 30, 0.78);
   border: 3px solid var(--accent, #38dafa);
   box-shadow: 0 32px 75px rgba(0,0,0,0.68), 0 0 42px var(--accent-glow, rgba(56,218,250,0.35));
 }}
 #card3d-img {{
   position: absolute; inset: 16px; border-radius: 24px;
-  background-size: cover; background-position: center;
+  background-size: cover; background-position: center 28%;
+  will-change: transform;
 }}
 .light-sweep {{
   position: absolute; top: -40%; bottom: -40%; width: 220px;
-  background: linear-gradient(110deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.28) 50%, rgba(255,255,255,0) 100%);
+  background: linear-gradient(110deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.26) 50%, rgba(255,255,255,0) 100%);
   transform: rotate(18deg); pointer-events: none; z-index: 15;
 }}
 #lower-glass {{
   position: absolute; left: 64px; right: 64px; top: 1055px;
   min-height: 335px; border-radius: 32px; padding: 26px 34px 30px;
-  background: rgba(11, 16, 28, 0.76);
+  background: rgba(11, 16, 28, 0.78);
   backdrop-filter: blur(22px) saturate(145%);
   -webkit-backdrop-filter: blur(22px) saturate(145%);
   border: 2.5px solid var(--accent, #38dafa);
   box-shadow: 0 24px 64px rgba(0,0,0,0.62), inset 0 1px 0 rgba(255,255,255,0.22);
   overflow: hidden; z-index: 12; display: none;
 }}
-.meta-row {{
-  display: flex; justify-content: space-between; align-items: center;
-  margin-bottom: 22px;
-}}
+.meta-row {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 22px; }}
 .tag-pill {{
   background: linear-gradient(135deg, #e11d2e 0%, #b91020 100%);
   color: #fff; font-size: 27px; padding: 8px 26px; border-radius: 14px;
@@ -659,8 +688,7 @@ html, body {{
 }}
 .num-pill {{
   background: rgba(18, 26, 42, 0.88); color: #eef5ff;
-  border: 2px solid var(--accent, #38dafa);
-  font-size: 26px; padding: 7px 22px; border-radius: 14px;
+  border: 2px solid var(--accent, #38dafa); font-size: 26px; padding: 7px 22px; border-radius: 14px;
 }}
 #headline-words {{
   display: flex; flex-wrap: wrap; gap: 10px 12px;
@@ -668,56 +696,53 @@ html, body {{
   font-size: 46px; line-height: 1.48; color: #fff;
   text-shadow: 0 4px 16px rgba(0,0,0,0.65);
 }}
-.w-tok {{
-  display: inline-block; padding: 2px 4px; border-radius: 10px;
-  will-change: transform, opacity;
-}}
+.w-tok {{ display: inline-block; padding: 2px 4px; border-radius: 10px; will-change: transform, opacity; }}
 .w-hl {{
   background: linear-gradient(135deg, #e11d2e 0%, #c81224 100%);
-  padding: 3px 16px; border-radius: 11px;
-  box-shadow: 0 0 22px rgba(225,29,46,0.65);
+  padding: 3px 16px; border-radius: 11px; box-shadow: 0 0 22px rgba(225,29,46,0.65);
 }}
-.w-active {{
-  color: #fde047;
-  text-shadow: 0 0 18px rgba(253,224,71,0.75);
-}}
+.w-active {{ color: #fde047; text-shadow: 0 0 18px rgba(253,224,71,0.75); }}
 .w-hl.w-active {{ color: #fff; box-shadow: 0 0 28px rgba(250,204,21,0.85); }}
 
 #cold-open {{ position: absolute; inset: 0; z-index: 18; display: none; }}
+#cold-montage-box {{
+  position: absolute; left: 72px; right: 72px; top: 245px; height: 470px;
+  border-radius: 30px; overflow: hidden;
+  border: 2.5px solid rgba(56,218,250,0.65);
+  box-shadow: 0 24px 70px rgba(0,0,0,0.72); background: #0c1424;
+}}
+#cold-montage-img {{
+  position: absolute; inset: 0;
+  background-size: cover; background-position: center 28%; will-change: transform;
+}}
 #cold-card {{
-  position: absolute; left: 66px; right: 66px; top: 530px;
-  padding: 58px 46px 46px; border-radius: 36px; text-align: center;
-  background: rgba(10, 16, 28, 0.78);
-  backdrop-filter: blur(24px) saturate(150%);
+  position: absolute; left: 66px; right: 66px; top: 760px;
+  padding: 54px 44px 42px; border-radius: 36px; text-align: center;
+  background: rgba(10, 16, 28, 0.82); backdrop-filter: blur(24px) saturate(150%);
   border: 3px solid #38dafa;
-  box-shadow: 0 30px 90px rgba(0,0,0,0.75), 0 0 55px rgba(56,218,250,0.35);
-  overflow: hidden;
+  box-shadow: 0 30px 90px rgba(0,0,0,0.75), 0 0 55px rgba(56,218,250,0.35); overflow: hidden;
 }}
 #cold-ribbon {{
-  position: absolute; top: 492px; left: 50%; transform: translateX(-50%) skewX(-12deg);
+  position: absolute; top: 724px; left: 50%; transform: translateX(-50%) skewX(-12deg);
   background: linear-gradient(135deg, #ef233c, #b80f20);
   padding: 12px 44px; border-radius: 10px; font-size: 32px;
   box-shadow: 0 12px 30px rgba(239,35,60,0.55); z-index: 20;
 }}
 #cold-ribbon span {{ display: inline-block; transform: skewX(12deg); }}
 #cold-hook-text {{
-  font-family: 'Lalezar', 'VazirBold', sans-serif;
-  font-size: 76px; line-height: 1.24; color: #fff;
-  display: flex; flex-wrap: wrap; justify-content: center; gap: 10px 14px;
-  margin-bottom: 26px;
+  font-family: 'Lalezar', 'VazirBold', sans-serif; font-size: 74px; line-height: 1.24; color: #fff;
+  display: flex; flex-wrap: wrap; justify-content: center; gap: 10px 14px; margin-bottom: 24px;
 }}
-#cold-sub {{ font-size: 34px; color: #facc15; margin-bottom: 18px; }}
+#cold-sub {{ font-size: 34px; color: #facc15; margin-bottom: 16px; }}
 #cold-meta {{ font-family: 'VazirReg', 'VazirBold', sans-serif; font-size: 28px; color: rgba(215,228,245,0.85); }}
 
 #outro-layer {{ position: absolute; inset: 0; z-index: 18; display: none; }}
 #outro-card {{
   position: absolute; left: 66px; right: 66px; top: 445px;
   padding: 46px 42px 50px; border-radius: 36px; text-align: center;
-  background: rgba(10, 16, 28, 0.80);
-  backdrop-filter: blur(24px) saturate(145%);
+  background: rgba(10, 16, 28, 0.80); backdrop-filter: blur(24px) saturate(145%);
   border: 3px solid #38dafa;
-  box-shadow: 0 32px 90px rgba(0,0,0,0.75), 0 0 48px rgba(56,218,250,0.30);
-  overflow: hidden;
+  box-shadow: 0 32px 90px rgba(0,0,0,0.75), 0 0 48px rgba(56,218,250,0.30); overflow: hidden;
 }}
 #outro-q-box {{
   background: rgba(18, 28, 44, 0.85); border: 2px solid rgba(250,204,21,0.75);
@@ -747,10 +772,7 @@ html, body {{
 }}
 
 #hud {{ position: absolute; inset: 0; pointer-events: none; z-index: 25; }}
-#prog-bars {{
-  position: absolute; top: 184px; left: 66px; right: 66px;
-  display: flex; gap: 12px; direction: ltr;
-}}
+#prog-bars {{ position: absolute; top: 184px; left: 66px; right: 66px; display: flex; gap: 12px; direction: ltr; }}
 .pbar-track {{ flex: 1; height: 8px; border-radius: 6px; background: rgba(255,255,255,0.24); overflow: hidden; }}
 .pbar-fill {{ height: 100%; width: 0%; border-radius: 6px; background: #fff; }}
 #hud-row {{
@@ -763,8 +785,7 @@ html, body {{
 #eq-bars {{ display: flex; align-items: center; gap: 6px; height: 52px; }}
 .eq-b {{
   width: 6px; height: 14px; border-radius: 4px;
-  background: var(--accent, #38dafa);
-  box-shadow: 0 0 12px var(--accent-glow, rgba(56,218,250,0.75));
+  background: var(--accent, #38dafa); box-shadow: 0 0 12px var(--accent-glow, rgba(56,218,250,0.75));
 }}
 #counter-pill {{
   background: rgba(12, 18, 30, 0.80); backdrop-filter: blur(12px);
@@ -773,9 +794,8 @@ html, body {{
 }}
 #footer-label {{
   position: absolute; top: 1435px; left: 0; right: 0; text-align: center;
-  font-family: 'VazirReg', 'VazirBold', sans-serif;
-  font-size: 25px; color: rgba(226,236,248,0.86);
-  text-shadow: 0 2px 10px rgba(0,0,0,0.9);
+  font-family: 'VazirReg', 'VazirBold', sans-serif; font-size: 25px;
+  color: rgba(226,236,248,0.86); text-shadow: 0 2px 10px rgba(0,0,0,0.9);
 }}
 #whip-streak {{
   position: absolute; top: -10%; bottom: -10%; width: 160px;
@@ -784,7 +804,7 @@ html, body {{
 }}
 #flash-overlay {{ position: absolute; inset: 0; background: #fff; opacity: 0; z-index: 36; pointer-events: none; }}
 #grain {{
-  position: absolute; inset: -60px; z-index: 40; pointer-events: none; opacity: 0.055;
+  position: absolute; inset: -60px; z-index: 40; pointer-events: none; opacity: 0.05;
   background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
   background-size: 220px 220px;
 }}
@@ -798,8 +818,11 @@ html, body {{
     <div class="orb" id="orb2" style="width:480px;height:480px;right:-80px;bottom:320px;background:#f5c62e;"></div>
     <div class="bg-vignette"></div>
 
-    <div id="depth-backdrop-text"></div>
-    <div id="depth-subject"></div>
+    <div id="depth-stage">
+      <div id="depth-bg-sharp"></div>
+      <div id="depth-backdrop-text"></div>
+      <div id="depth-subject"></div>
+    </div>
 
     <div id="card3d-wrap">
       <div id="card3d-inner">
@@ -819,6 +842,7 @@ html, body {{
   </div>
 
   <div id="cold-open">
+    <div id="cold-montage-box"><div id="cold-montage-img"></div></div>
     <div id="cold-ribbon"><span>● بولتین فوری</span></div>
     <div id="cold-card">
       <div class="light-sweep" id="sweep-cold"></div>
@@ -874,6 +898,8 @@ const sceneWrap = document.getElementById('scene-wrap');
 const bgLayer = document.getElementById('bg-layer');
 const orb1 = document.getElementById('orb1');
 const orb2 = document.getElementById('orb2');
+const depthStage = document.getElementById('depth-stage');
+const depthBgSharp = document.getElementById('depth-bg-sharp');
 const depthText = document.getElementById('depth-backdrop-text');
 const depthSubj = document.getElementById('depth-subject');
 const card3dWrap = document.getElementById('card3d-wrap');
@@ -883,6 +909,8 @@ const slideTag = document.getElementById('slide-tag');
 const slideNum = document.getElementById('slide-num');
 const hlWordsBox = document.getElementById('headline-words');
 const coldOpen = document.getElementById('cold-open');
+const coldMontageBox = document.getElementById('cold-montage-box');
+const coldMontageImg = document.getElementById('cold-montage-img');
 const coldCard = document.getElementById('cold-card');
 const coldHook = document.getElementById('cold-hook-text');
 const coldSub = document.getElementById('cold-sub');
@@ -967,22 +995,21 @@ function mountNewsSlide(idx) {{
   slideTag.textContent = sl.tag;
   slideNum.textContent = sl.num_fa;
   counterPill.textContent = sl.counter_fa;
-  bgLayer.style.backgroundImage = sl.bg_uri ? `url('${{sl.bg_uri}}')` : 'none';
+  bgLayer.style.backgroundImage = sl.orig_uri ? `url('${{sl.orig_uri}}')` : 'none';
 
-  if (sl.has_depth && sl.fg_uri) {{
-    depthText.style.display = 'block';
+  if (sl.has_depth && sl.hero_uri && sl.fg_uri) {{
+    depthStage.style.display = 'block';
+    depthBgSharp.style.backgroundImage = `url('${{sl.hero_uri}}')`;
     depthText.textContent = sl.backdrop_word;
-    depthSubj.style.display = 'block';
     depthSubj.style.backgroundImage = `url('${{sl.fg_uri}}')`;
-    depthSubj.style.filter = `drop-shadow(0 0 26px ${{glow}})`;
+    depthSubj.style.filter = `drop-shadow(0 0 22px ${{glow}})`;
     card3dWrap.style.display = 'none';
-    lowerGlass.style.top = '1065px';
+    lowerGlass.style.top = '1045px';
   }} else {{
-    depthText.style.display = 'none';
-    depthSubj.style.display = 'none';
+    depthStage.style.display = 'none';
     card3dWrap.style.display = 'block';
-    card3dImg.style.backgroundImage = sl.bg_uri ? `url('${{sl.bg_uri}}')` : 'none';
-    lowerGlass.style.top = '1085px';
+    card3dImg.style.backgroundImage = sl.orig_uri ? `url('${{sl.orig_uri}}')` : 'none';
+    lowerGlass.style.top = '1055px';
   }}
 
   hlWordsBox.innerHTML = '';
@@ -1032,34 +1059,34 @@ window.seekTo = function(t) {{
     hud.style.display = 'none';
     lowerGlass.style.display = 'none';
     card3dWrap.style.display = 'none';
-    depthText.style.display = 'none';
-    depthSubj.style.display = 'none';
+    depthStage.style.display = 'none';
 
     const mPhotos = D.montage_uris || [];
-    if (mPhotos.length > 0 && lt < 0.85) {{
-      const slot = 0.85 / mPhotos.length;
+    if (mPhotos.length > 0) {{
+      coldMontageBox.style.display = 'block';
+      const slot = Math.max(0.45, seg.dur / mPhotos.length);
       const mi = Math.min(mPhotos.length - 1, Math.floor(lt / slot));
       const slt = (lt - mi * slot) / Math.max(0.05, slot);
       bgLayer.style.backgroundImage = `url('${{mPhotos[mi]}}')`;
-      bgLayer.style.transform = `scale(${{(1.04 + 0.16 * slt).toFixed(4)}})`;
-      bgLayer.style.filter = 'brightness(0.68) contrast(1.12)';
-      if (slt < 0.20) flashOverlay.style.opacity = (0.38 * (1 - slt / 0.20)).toFixed(3);
-    }} else if (mPhotos.length > 0) {{
-      bgLayer.style.backgroundImage = `url('${{mPhotos[0]}}')`;
-      bgLayer.style.transform = `scale(${{(1.08 + 0.06 * frac).toFixed(4)}})`;
-      bgLayer.style.filter = 'blur(14px) brightness(0.45)';
+      bgLayer.style.transform = 'scale(1.04)';
+      bgLayer.style.filter = 'blur(20px) brightness(0.40)';
+      coldMontageImg.style.backgroundImage = `url('${{mPhotos[mi]}}')`;
+      coldMontageImg.style.transform = `scale(${{(1.00 + 0.05 * slt).toFixed(4)}})`;
+      if (slt < 0.14 && mi > 0) flashOverlay.style.opacity = (0.24 * (1 - slt / 0.14)).toFixed(3);
+    }} else {{
+      coldMontageBox.style.display = 'none';
     }}
 
-    const pIn = easeOutBack(lt / 0.42);
-    const sc = 0.84 + 0.16 * pIn;
-    const rotX = (1 - easeOutCubic(lt / 0.45)) * 16;
+    const pIn = easeOutBack(lt / 0.40);
+    const sc = 0.88 + 0.12 * pIn;
+    const rotX = (1 - easeOutCubic(lt / 0.42)) * 12;
     coldCard.style.transform = `perspective(1200px) scale(${{sc.toFixed(4)}}) rotateX(${{rotX.toFixed(2)}}deg)`;
-    coldCard.style.opacity = clamp(lt / 0.18, 0, 1).toFixed(3);
+    coldCard.style.opacity = clamp(lt / 0.16, 0, 1).toFixed(3);
     sweepCold.style.left = (-320 + 1500 * ((lt * 0.85) % 1)) + 'px';
 
-    if (lt > seg.dur - 0.22) {{
-      const wp = (lt - (seg.dur - 0.22)) / 0.22;
-      sceneWrap.style.filter = `blur(${{(wp * 14).toFixed(1)}}px)`;
+    if (lt > seg.dur - 0.20) {{
+      const wp = (lt - (seg.dur - 0.20)) / 0.20;
+      sceneWrap.style.filter = `blur(${{(wp * 12).toFixed(1)}}px)`;
       whipStreak.style.opacity = Math.sin(wp * Math.PI).toFixed(3);
       whipStreak.style.left = (-200 + 1480 * wp) + 'px';
     }}
@@ -1086,56 +1113,56 @@ window.seekTo = function(t) {{
       }}
     }});
 
-    if (sl.has_depth && sl.fg_uri) {{
-      bgLayer.style.transform = `translate3d(${{(-16 * frac).toFixed(1)}}px, 0, 0) scale(${{(1.02 + 0.09 * frac).toFixed(4)}})`;
-      bgLayer.style.filter = 'blur(2.5px) brightness(0.76) contrast(1.08)';
-      const txtY = 55 * (1 - easeOutCubic(lt / 0.45));
-      depthText.style.transform = `translate3d(0, ${{txtY.toFixed(1)}}px, 0) scale(${{(0.92 + 0.10 * frac).toFixed(4)}})`;
-      depthText.style.opacity = clamp(lt / 0.25, 0, 1).toFixed(3);
-      const fgY = 26 * (1 - easeOutCubic(lt / 0.38));
-      depthSubj.style.transform = `translate3d(${{(20 * frac).toFixed(1)}}px, ${{fgY.toFixed(1)}}px, 0) scale(${{(1.04 + 0.15 * frac).toFixed(4)}})`;
+    bgLayer.style.transform = `scale(${{(1.02 + 0.04 * frac).toFixed(4)}})`;
+    bgLayer.style.filter = 'blur(22px) brightness(0.42) saturate(1.22)';
+
+    if (sl.has_depth && sl.hero_uri && sl.fg_uri) {{
+      depthBgSharp.style.transform = `translate3d(${{(-10 * frac).toFixed(1)}}px, 0, 0) scale(${{(1.00 + 0.04 * frac).toFixed(4)}})`;
+      const txtY = 38 * (1 - easeOutCubic(lt / 0.42));
+      depthText.style.transform = `translate3d(0, ${{txtY.toFixed(1)}}px, 0) scale(${{(0.95 + 0.06 * frac).toFixed(4)}})`;
+      depthText.style.opacity = clamp(lt / 0.22, 0, 1).toFixed(3);
+      const fgY = 18 * (1 - easeOutCubic(lt / 0.36));
+      depthSubj.style.transform = `translate3d(${{(12 * frac).toFixed(1)}}px, ${{fgY.toFixed(1)}}px, 0) scale(${{(1.01 + 0.06 * frac).toFixed(4)}})`;
     }} else {{
-      bgLayer.style.transform = `scale(${{(1.05 + 0.08 * frac).toFixed(4)}})`;
-      bgLayer.style.filter = 'blur(18px) brightness(0.46) saturate(1.25)';
-      const cardIn = easeOutCubic(lt / 0.42);
-      const rotY = Math.sin(t * 1.15 + seg.idx) * 5.2;
-      const rotX = Math.cos(t * 0.95) * 2.4 + (1 - cardIn) * 14;
-      const cy = (1 - cardIn) * 70 + Math.sin(t * 1.6) * 8;
+      const cardIn = easeOutCubic(lt / 0.40);
+      const rotY = Math.sin(t * 1.1 + seg.idx) * 4.2;
+      const rotX = Math.cos(t * 0.9) * 2.0 + (1 - cardIn) * 12;
+      const cy = (1 - cardIn) * 56 + Math.sin(t * 1.5) * 6;
       card3dWrap.style.transform = `translate3d(0, ${{cy.toFixed(1)}}px, 0) rotateY(${{rotY.toFixed(2)}}deg) rotateX(${{rotX.toFixed(2)}}deg)`;
-      card3dImg.style.transform = `scale(${{(1.02 + 0.09 * frac).toFixed(4)}})`;
+      card3dImg.style.transform = `scale(${{(1.00 + 0.04 * frac).toFixed(4)}})`;
       sweepCard.style.left = (-300 + 1450 * ((lt * 0.55) % 1)) + 'px';
     }}
 
-    const glIn = easeOutCubic(lt / 0.34);
-    lowerGlass.style.transform = `translate3d(0, ${{(42 * (1 - glIn)).toFixed(1)}}px, 0)`;
+    const glIn = easeOutCubic(lt / 0.32);
+    lowerGlass.style.transform = `translate3d(0, ${{(38 * (1 - glIn)).toFixed(1)}}px, 0)`;
     lowerGlass.style.opacity = clamp(lt / 0.16, 0, 1).toFixed(3);
     sweepLower.style.left = (-300 + 1500 * (((lt + 0.35) * 0.48) % 1)) + 'px';
 
-    const spStart = sl.speech_start || 0.14;
+    const spStart = sl.speech_start || 0.15;
     const spDur = Math.max(0.8, sl.speech_dur || (seg.dur - 0.35));
     const nW = wordSpans.length;
     wordSpans.forEach((sp, wi) => {{
       const wt = spStart + (wi / Math.max(1, nW)) * (spDur * 0.86);
       const wp = clamp((lt - wt) / 0.16, 0, 1);
-      const scW = 0.78 + 0.22 * easeOutBack(wp);
+      const scW = 0.82 + 0.18 * easeOutBack(wp);
       sp.style.opacity = wp.toFixed(3);
-      sp.style.transform = `scale(${{scW.toFixed(3)}}) translateY(${{(10 * (1 - wp)).toFixed(1)}}px)`;
+      sp.style.transform = `scale(${{scW.toFixed(3)}}) translateY(${{(8 * (1 - wp)).toFixed(1)}}px)`;
       const isNow = (lt >= wt && lt < wt + (spDur / Math.max(1, nW)) * 1.25);
       if (isNow) sp.classList.add('w-active');
       else sp.classList.remove('w-active');
     }});
 
-    if (lt < 0.20) {{
-      const wp = 1 - lt / 0.20;
-      sceneWrap.style.filter = `blur(${{(wp * 11).toFixed(1)}}px)`;
-      sceneWrap.style.transform = `translateX(${{(-wp * 75).toFixed(1)}}px)`;
+    if (lt < 0.18) {{
+      const wp = 1 - lt / 0.18;
+      sceneWrap.style.filter = `blur(${{(wp * 10).toFixed(1)}}px)`;
+      sceneWrap.style.transform = `translateX(${{(-wp * 65).toFixed(1)}}px)`;
+      whipStreak.style.opacity = (wp * 0.80).toFixed(3);
+      whipStreak.style.left = (1280 - 1480 * (lt / 0.18)) + 'px';
+    }} else if (lt > seg.dur - 0.18) {{
+      const wp = (lt - (seg.dur - 0.18)) / 0.18;
+      sceneWrap.style.filter = `blur(${{(wp * 10).toFixed(1)}}px)`;
+      sceneWrap.style.transform = `translateX(${{(wp * 65).toFixed(1)}}px)`;
       whipStreak.style.opacity = (wp * 0.85).toFixed(3);
-      whipStreak.style.left = (1280 - 1480 * (lt / 0.20)) + 'px';
-    }} else if (lt > seg.dur - 0.20) {{
-      const wp = (lt - (seg.dur - 0.20)) / 0.20;
-      sceneWrap.style.filter = `blur(${{(wp * 12).toFixed(1)}}px)`;
-      sceneWrap.style.transform = `translateX(${{(wp * 75).toFixed(1)}}px)`;
-      whipStreak.style.opacity = (wp * 0.90).toFixed(3);
       whipStreak.style.left = (-200 + 1480 * wp) + 'px';
     }}
     return;
@@ -1146,15 +1173,14 @@ window.seekTo = function(t) {{
   hud.style.display = 'none';
   lowerGlass.style.display = 'none';
   card3dWrap.style.display = 'none';
-  depthText.style.display = 'none';
-  depthSubj.style.display = 'none';
+  depthStage.style.display = 'none';
   bgLayer.style.backgroundImage = 'none';
 
-  const oIn = easeOutBack(lt / 0.38);
-  outroCard.style.transform = `scale(${{(0.88 + 0.12 * oIn).toFixed(4)}})`;
+  const oIn = easeOutBack(lt / 0.36);
+  outroCard.style.transform = `scale(${{(0.90 + 0.10 * oIn).toFixed(4)}})`;
   sweepOutro.style.left = (-300 + 1480 * ((lt * 0.65) % 1)) + 'px';
 
-  const clickT = seg.dur * 0.45;
+  const clickT = seg.dur * 0.48;
   const cdt = lt - clickT;
   if (cdt >= 0) {{
     followPill.classList.add('followed');
@@ -1199,11 +1225,17 @@ async def render_cinema_reel_playwright(items: list, editorial: dict, narration:
     montage_uris = []
     for idx, it in enumerate(items[:n_news]):
         res = await asyncio.to_thread(extract_subject_cutout_sync, it.get("photo", ""), work_dir, idx)
-        bg_uri = Path(res["bg_path"]).resolve().as_uri() if res["bg_path"] else ""
+        orig_uri = Path(res["orig_path"]).resolve().as_uri() if res["orig_path"] else ""
+        hero_uri = Path(res["hero_path"]).resolve().as_uri() if res["hero_path"] else ""
         fg_uri = Path(res["fg_path"]).resolve().as_uri() if res["fg_path"] else ""
-        if bg_uri:
-            montage_uris.append(bg_uri)
-        depth_assets.append({"bg_uri": bg_uri, "fg_uri": fg_uri, "has_depth": res["has_depth"]})
+        if orig_uri:
+            montage_uris.append(orig_uri)
+        depth_assets.append({
+            "orig_uri": orig_uri,
+            "hero_uri": hero_uri,
+            "fg_uri": fg_uri,
+            "has_depth": res["has_depth"],
+        })
 
     jnow = jdatetime.datetime.fromgregorian(datetime=get_now())
     date_str = to_fa(f"{j_days[jnow.weekday()]} {jnow.day} {j_months[jnow.month]} {jnow.year}")
@@ -1226,8 +1258,8 @@ async def render_cinema_reel_playwright(items: list, editorial: dict, narration:
             {"text": w, "hl": w.strip("«»\"'،؛:!.؟?()-—/") in kw_set}
             for w in (ed.get("display_headline") or "").split()
         ]
-        sp_st, sp_du = spans[idx + 1] if (idx + 1) < len(spans) else (0.14, 3.0)
-        da = depth_assets[idx] if idx < len(depth_assets) else {"bg_uri": "", "fg_uri": "", "has_depth": False}
+        sp_st, sp_du = spans[idx + 1] if (idx + 1) < len(spans) else (0.15, 3.0)
+        da = depth_assets[idx] if idx < len(depth_assets) else {"orig_uri": "", "hero_uri": "", "fg_uri": "", "has_depth": False}
         slides_payload.append({
             "headline": ed.get("display_headline", ""),
             "words": words_arr,
@@ -1235,7 +1267,8 @@ async def render_cinema_reel_playwright(items: list, editorial: dict, narration:
             "backdrop_word": ed.get("backdrop_word", ed.get("tag", "فوری")),
             "num_fa": to_fa(f"خبر {idx + 1:02d}"),
             "counter_fa": to_fa(f"{idx + 1:02d} / {n_news:02d}"),
-            "bg_uri": da["bg_uri"],
+            "orig_uri": da["orig_uri"],
+            "hero_uri": da["hero_uri"],
             "fg_uri": da["fg_uri"],
             "has_depth": da["has_depth"],
             "speech_start": sp_st,
@@ -1265,7 +1298,8 @@ async def render_cinema_reel_playwright(items: list, editorial: dict, narration:
 
     fps = 25
     total_sec = sum(narration["durs"])
-    total_frames = max(25, int(round(total_sec * fps)))
+    # ۰.۲۰ ثانیه حاشیه امن ویدئویی در پایان تا آخرین کلمه هرگز توسط -shortest بریده نشود
+    total_frames = max(25, int(math.ceil((total_sec + 0.20) * fps)))
     out_mp4 = os.path.join(tmp_root, f"cinema3d_{int(time.time() * 1000)}.mp4")
 
     ff_cmd = [
@@ -1334,8 +1368,9 @@ async def render_cinema_reel_playwright(items: list, editorial: dict, narration:
 
 
 async def build_luxury_cinema_reel(session, items: list, work_dir: str, helpers: dict) -> tuple:
-    """نقطه ورود یکپارچه ترکیب ۱ + ۲ + ۳ (وب 3D + عمق 2.5D + سناریوی محاوره‌ای + طراحی صدای چندلایه)."""
+    """نقطه ورود یکپارچه ترکیب ۱ + ۲ + ۳ (کادر کامل بدون زوم + 2.5D + سناریوی کامل + صدای چندلایه)."""
     editorial = await prepare_cinema_editorial(session, items, helpers)
     narration = await prepare_cinema_audio(session, editorial, work_dir, helpers)
     mp4_path, depth_cnt = await render_cinema_reel_playwright(items, editorial, narration, work_dir, helpers)
     return mp4_path, narration, editorial, depth_cnt
+    
